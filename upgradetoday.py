@@ -10,7 +10,8 @@ Two ways to run:
     WORDFENCE_API_KEY="your-key" python3 upgradetoday.py
 
 Data sources:
-    Versions        endoflife.date (open API)
+    WordPress ver.  endoflife.date (open API)
+    Drupal versions drupal.org release feed and endoflife.date; the newer answer wins
     WordPress vulns Wordfence Intelligence v3 (free API key), cached 6 hours
     Drupal vulns    drupal.org core security advisories RSS (open)
 """
@@ -40,14 +41,14 @@ VULN_CACHE_SECONDS = 6 * 3600
 WORDFENCE_URL = "https://www.wordfence.com/api/intelligence/v3/vulnerabilities/production"
 WORDFENCE_KEY = os.environ.get("WORDFENCE_API_KEY", "")
 CORE_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".wordpress_core_vulns.json")
+DRUPAL_MAJORS = (10, 11, 12)  # one card each, in this order
+DRUPAL_RELEASES_URL = "https://updates.drupal.org/release-history/drupal/current"
 DRUPAL_RSS_URL = "https://www.drupal.org/security/rss.xml"
 DRUPAL_CRITICAL_LEVELS = ("Highly critical", "Critical")
 USER_AGENT = f"upgradetoday/1.0 (+{SITE_URL})"
 
-PRODUCTS = [
-    ("wordpress", "WordPress", "https://wordpress.org/download/"),
-    ("drupal", "Drupal", "https://www.drupal.org/project/drupal/releases"),
-]
+WORDPRESS_LINK = "https://wordpress.org/download/"
+DRUPAL_LINK = "https://www.drupal.org/project/drupal/releases"
 
 
 # ---------- fetching ----------
@@ -136,6 +137,71 @@ def wordpress_critical_fixes_in(version, core_records):
     return sorted(hits, key=lambda h: -float(h["score"]))
 
 
+# ---------- Drupal versions ----------
+
+def version_key(version):
+    """'11.4.15' -> (11, 4, 15), or None for anything that isn't a stable x.y.z release."""
+    return tuple(map(int, version.split("."))) if re.fullmatch(r"\d+\.\d+\.\d+", version or "") else None
+
+
+def newest_per_major(releases):
+    """[(version, date), ...] -> {major: (version, date)}, stable releases only."""
+    newest = {}
+    for version, date in releases:
+        key = version_key(version)
+        if key and (key[0] not in newest or key > version_key(newest[key[0]][0])):
+            newest[key[0]] = (version, date)
+    return newest
+
+
+def drupal_org_releases(xml_text=None):
+    """drupal.org's own release feed -> ({major: (version, date)}, supported majors)."""
+    root = ET.fromstring(xml_text if xml_text is not None else fetch(DRUPAL_RELEASES_URL))
+    releases = []
+    for rel in root.iter("release"):
+        if (rel.findtext("status") or "published") != "published":
+            continue
+        stamp = rel.findtext("date") or ""
+        date = f"{datetime.fromtimestamp(int(stamp), timezone.utc):%Y-%m-%d}" if stamp.isdigit() else ""
+        releases.append((rel.findtext("version") or "", date))
+    newest = newest_per_major(releases)
+    if not newest:
+        raise ValueError("no stable releases in the drupal.org feed")
+    # "10.6.,11.5.,12.0." -> {10, 11, 12}
+    branches = root.findtext("supported_branches") or ""
+    return newest, {int(m) for m in re.findall(r"(?:^|,)\s*(\d+)\.", branches)}
+
+
+def endoflife_releases(feed=None):
+    """endoflife.date -> ({major: (version, date)}, supported majors)."""
+    feed = feed if feed is not None else fetch_json("https://endoflife.date/api/v1/products/drupal")
+    cycles = feed["result"]["releases"]
+    newest = newest_per_major((c["latest"]["name"], c["latest"].get("date") or "") for c in cycles if c.get("latest"))
+    return newest, {int(c["name"].split(".")[0]) for c in cycles if not c["isEol"]}
+
+
+def drupal_versions():
+    """{major: {"version", "date", "eol"}}, using the newest release either source knows about.
+
+    One source being down or behind doesn't matter, as long as the other is current.
+    A major is end of life if either source says it has no supported branch left.
+    """
+    found = []
+    for source in (drupal_org_releases, endoflife_releases):
+        try:
+            found.append(source())
+        except Exception as e:
+            print(f"[drupal] {source.__name__} failed: {e}", file=sys.stderr)
+    result = {}
+    for major in DRUPAL_MAJORS:
+        options = [newest[major] for newest, _ in found if major in newest]
+        if options:
+            version, date = max(options, key=lambda o: version_key(o[0]))  # ties go to drupal.org
+            eol = any(supported and major not in supported for _, supported in found)
+            result[major] = {"version": version, "date": date, "eol": eol}
+    return result
+
+
 # ---------- Drupal (drupal.org advisories) ----------
 
 def drupal_critical_fixes_in(version, rss_text=None):
@@ -168,23 +234,41 @@ def drupal_critical_fixes_in(version, rss_text=None):
 
 # ---------- assembling ----------
 
+def new_item(slug, name, link, version=None, date="", eol=False):
+    return {"slug": slug, "name": name, "link": link, "version": version, "date": date, "eol": eol, "vulns": None}
+
+
+def add_fixes(item, lookup):
+    """Fill in item["vulns"], or an error message if the lookup fails."""
+    if not item["version"]:
+        return
+    try:
+        item["vulns"] = lookup(item["version"])
+    except Exception as e:
+        print(f"[{item['slug']}] vulnerability lookup failed: {e}", file=sys.stderr)
+        item["vuln_error"] = "Vulnerability data unavailable"
+
+
 def get_data():
-    data = []
-    for slug, name, link in PRODUCTS:
-        item = {"slug": slug, "name": name, "link": link, "version": None, "date": "", "vulns": None}
-        try:
-            item["version"], item["date"] = latest_for(slug)
-        except Exception as e:
-            print(f"[{slug}] version lookup failed: {e}", file=sys.stderr)
-        if item["version"]:
-            try:
-                if slug == "wordpress":
-                    item["vulns"] = wordpress_critical_fixes_in(item["version"], wordpress_core_vulns())
-                elif slug == "drupal":
-                    item["vulns"] = drupal_critical_fixes_in(item["version"])
-            except Exception as e:
-                print(f"[{slug}] vulnerability lookup failed: {e}", file=sys.stderr)
-                item["vuln_error"] = "Vulnerability data unavailable"
+    wordpress = new_item("wordpress", "WordPress", WORDPRESS_LINK)
+    try:
+        wordpress["version"], wordpress["date"] = latest_for("wordpress")
+    except Exception as e:
+        print(f"[wordpress] version lookup failed: {e}", file=sys.stderr)
+    add_fixes(wordpress, lambda v: wordpress_critical_fixes_in(v, wordpress_core_vulns()))
+
+    try:
+        rss = fetch(DRUPAL_RSS_URL)  # fetched once, shared by every Drupal card
+    except Exception as e:
+        print(f"[drupal] advisory feed failed: {e}", file=sys.stderr)
+        rss = ""  # unparseable, so each card reports the data as unavailable
+    versions = drupal_versions()
+    data = [wordpress]
+    for major in DRUPAL_MAJORS:
+        found = versions.get(major, {})
+        link = f"{DRUPAL_LINK}/{found['version']}" if found else DRUPAL_LINK
+        item = new_item(f"drupal-{major}", f"Drupal {major}", link, **found)
+        add_fixes(item, lambda v: drupal_critical_fixes_in(v, rss))
         data.append(item)
     return data
 
@@ -257,7 +341,8 @@ def item_sentence(item):
     s = f"The latest {item['name']} release is {item['version']}"
     s += f", released {when}" if when else ""
     fixes = fix_count_phrase(item)
-    return s + (f". It fixes {fixes}." if fixes else ".")
+    s += f". It fixes {fixes}." if fixes else "."
+    return s + (f" {item['name']} is end of life." if item["eol"] else "")
 
 
 def summary_sentences(data):
@@ -265,24 +350,33 @@ def summary_sentences(data):
 
 
 def page_title(data):
-    parts = [f"{i['name']} {i['version']}" for i in data if i["version"]]
+    # "WordPress 7.2 & Drupal 12.0.1, 11.5.1, 10.6.24"
+    wordpress = [i["version"] for i in data if i["version"] and i["slug"] == "wordpress"]
+    drupal = [i["version"] for i in reversed(data) if i["version"] and i["slug"] != "wordpress"]
+    parts = [f"{name} {', '.join(v)}" for name, v in (("WordPress", wordpress), ("Drupal", drupal)) if v]
     lead = " & ".join(parts) if parts else "Latest WordPress & Drupal releases"
     return f"{lead}: Critical Security Fixes | Upgrade Today"
 
 
 def latest_json(data, checked_at):
+    products = {
+        i["slug"]: {
+            "name": i["name"],
+            "latest_version": i["version"],
+            "released": i["date"] or None,
+            "end_of_life": i["eol"],
+            "critical_fixes": i["vulns"],
+        }
+        for i in data
+    }
+    # "drupal" stays as the newest major, so anything already reading this file keeps working
+    newest = next((i for i in reversed(data) if i["slug"].startswith("drupal-") and i["version"]), None)
+    if newest:
+        products["drupal"] = {**products[newest["slug"]], "name": "Drupal"}
     return {
         "checked": checked_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "source": SITE_URL,
-        "products": {
-            i["slug"]: {
-                "name": i["name"],
-                "latest_version": i["version"],
-                "released": i["date"] or None,
-                "critical_fixes": i["vulns"],
-            }
-            for i in data
-        },
+        "products": products,
     }
 
 
@@ -338,7 +432,7 @@ def llms_txt(data, checked_at):
         "# Upgrade Today",
         "",
         "> Do I need to upgrade WordPress or Drupal today? This page shows the latest stable release "
-        "of each, and only the critical security vulnerabilities that release fixes. Updated hourly.",
+        "of WordPress and of each recent Drupal major version, and only the critical security vulnerabilities that release fixes. Updated hourly.",
         "",
         f"Last checked: {checked_at:%Y-%m-%d %H:%M} UTC",
         "",
@@ -349,7 +443,8 @@ def llms_txt(data, checked_at):
         if not item["version"]:
             continue
         when = nice_date(item["date"])
-        lines.append(f"- {item['name']} {item['version']}" + (f" (released {when})" if when else ""))
+        lines.append(f"- {item['name']}: {item['version']}" + (f" (released {when})" if when else "")
+                     + (" — end of life, no longer supported" if item["eol"] else ""))
         for v in item["vulns"] or []:
             cve = f", {v['cve']}" if v["cve"] else ""
             lines.append(f"  - Critical fix: {v['title']} (severity {v['score']}{cve}) — {v['link']}")
@@ -360,7 +455,7 @@ def llms_txt(data, checked_at):
         "## Data",
         "",
         f"- [latest.json]({SITE_URL}/latest.json): the same information as JSON",
-        "- Versions: endoflife.date. WordPress vulnerabilities: Wordfence Intelligence (core entries rated Critical "
+        "- Versions: drupal.org and endoflife.date. WordPress vulnerabilities: Wordfence Intelligence (core entries rated Critical "
         "whose patched versions include the latest release). Drupal: drupal.org core advisories rated "
         "Critical or Highly critical that name the latest release as the fix.",
         "",
@@ -398,22 +493,19 @@ def card(item):
         when = nice_date(item["date"])
         meta = (f'Released <time datetime="{html.escape(item["date"][:10])}">{when}</time>'
                 if when else "&nbsp;")
-        cls = ""
+        cls = " is-eol" if item["eol"] else ""
     else:
         version, meta, cls = "—", "Couldn't reach the data source", " error"
-    sentence = item_sentence(item)
+    tag = ' <span class="eol">End of life</span>' if item["eol"] else ""
     return f"""
-     <div class="col">
       <section class="card{cls}">
         <a class="top" href="{html.escape(item['link'])}" target="_blank" rel="noopener">
-          <span class="label">{name}</span>
+          <span class="label">{name}{tag}</span>
           <span class="version">{version}</span>
           <span class="meta">{meta}</span>
         </a>
         {vuln_section(item)}
-      </section>
-      <p class="caption">{html.escape(sentence)}</p>
-     </div>"""
+      </section>"""
 
 
 def render(data, checked_at):
@@ -470,14 +562,11 @@ def render(data, checked_at):
     font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   }}
   .panel {{
-    width: 100%; max-width: 980px;
+    width: 100%; max-width: 1120px;
     display: flex; flex-direction: column; align-items: center; gap: 2.5rem;
     padding: clamp(2rem, 5vw, 3.5rem) clamp(1rem, 4vw, 3rem);
     background: var(--panel); border-radius: 28px;
   }}
-  /* Each column spans two shared grid rows (card, caption), so cards line up at equal height */
-  .col {{ display: grid; grid-row: span 2; grid-template-rows: subgrid; row-gap: .75rem; }}
-  .caption {{ font-size: .8rem; line-height: 1.5; color: var(--muted); text-align: center; text-wrap: balance; padding: 0 .75rem; }}
   .tip {{ color: var(--tip); text-decoration: none; font-weight: 600; font-size: .95rem; }}
   .tip .heart {{ font-size: 1.05em; }}
   .tip:hover {{ text-decoration: underline; }}
@@ -495,10 +584,7 @@ def render(data, checked_at):
   @keyframes blink {{ 50% {{ opacity: 0; }} }}
   @media (prefers-reduced-motion: reduce) {{ .pixel .pC {{ animation: none; }} }}
   .eyebrow {{ font-size: .8rem; font-weight: 600; letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }}
-  .grid {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-    column-gap: 1.5rem; row-gap: 2rem; width: 100%; max-width: 820px;
-  }}
+  .grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; width: 100%; }}
   .card {{
     display: flex; flex-direction: column;
     border-radius: 16px; background: var(--surface); border: 1px solid var(--border);
@@ -507,42 +593,52 @@ def render(data, checked_at):
   .card .vulns {{ flex: 1; }}
   .card:hover {{ border-color: var(--accent); }}
   .top {{
-    display: flex; flex-direction: column; align-items: center; gap: .75rem;
-    padding: 2.5rem 1.5rem; color: inherit; text-decoration: none;
+    display: flex; flex-direction: column; align-items: center; gap: .5rem;
+    padding: 1.5rem .75rem 1.25rem; color: inherit; text-decoration: none;
   }}
   .top:focus-visible {{ outline: 2px solid var(--accent); outline-offset: -2px; }}
-  .label {{ font-size: 1rem; font-weight: 500; color: var(--muted); }}
+  .label {{ font-size: .9rem; font-weight: 500; color: var(--muted); white-space: nowrap; }}
+  .eol {{
+    margin-left: .25rem; padding: .1rem .4rem; border: 1px solid; border-radius: 99px;
+    color: var(--critical); font-size: .62rem; font-weight: 600; vertical-align: .1em;
+  }}
   .version {{
-    font: 700 clamp(2.75rem, 7vw, 4rem)/1 ui-monospace, "SF Mono", Menlo, monospace;
+    font: 700 2.1rem/1 ui-monospace, "SF Mono", Menlo, monospace;
     color: var(--accent); letter-spacing: -.02em;
   }}
-  .meta {{ font-size: .85rem; color: var(--muted); }}
+  .meta {{ font-size: .78rem; color: var(--muted); text-align: center; text-wrap: balance; }}
+  .is-eol .version {{ color: var(--muted); }}
   .error .version {{ color: var(--critical); }}
-  .vulns {{ border-top: 1px solid var(--border); padding: 1rem 1.25rem 1.25rem; }}
+  .vulns {{ border-top: 1px solid var(--border); padding: .85rem; }}
   .vhead {{
     font-size: .7rem; font-weight: 600; letter-spacing: .14em; text-transform: uppercase;
     color: var(--critical); margin-bottom: .6rem;
   }}
-  .none {{ font-size: .85rem; color: var(--muted); text-align: center; }}
+  .none {{ font-size: .8rem; color: var(--muted); text-align: center; }}
   .vulns ul {{ list-style: none; display: flex; flex-direction: column; gap: .5rem; }}
   .vulns li a {{
-    display: flex; gap: .75rem; align-items: flex-start;
+    display: flex; flex-direction: column; gap: .15rem;
     padding: .65rem .75rem; border-radius: 10px;
     background: var(--critical-bg); color: inherit; text-decoration: none;
-    font-size: .85rem; line-height: 1.4;
+    font-size: .82rem; line-height: 1.4;
   }}
   .vulns li a:hover .vtitle {{ text-decoration: underline; }}
   .score {{
-    flex: none; font: 700 .8rem/1.4 ui-monospace, Menlo, monospace; color: var(--critical);
-    min-width: 2.2em; white-space: nowrap;
+    font: 700 .8rem/1.4 ui-monospace, Menlo, monospace; color: var(--critical);
   }}
   .score.level {{ font: 600 .65rem/1.9 system-ui, sans-serif; letter-spacing: .08em; text-transform: uppercase; }}
-  .cve {{ color: var(--muted); font-size: .75rem; white-space: nowrap; }}
+  .cve {{ display: block; color: var(--muted); font-size: .75rem; white-space: nowrap; }}
   footer {{
     display: flex; flex-direction: column; gap: .4rem; padding-bottom: .5rem;
     font-size: .75rem; line-height: 1.5; color: var(--muted); text-align: center; max-width: 980px;
   }}
   footer a {{ color: inherit; }}
+  @media (max-width: 860px) {{ .grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+  @media (max-width: 600px) {{
+    .grid {{ grid-template-columns: minmax(0, 1fr); }}
+    .version {{ font-size: 2.5rem; }}
+    .vulns {{ padding: 1rem; }}
+  }}
 </style>
 </head>
 <body>
@@ -557,7 +653,8 @@ def render(data, checked_at):
     {tip}
   </main>
   <footer>
-    <p>Checked <time id="checked" datetime="{iso}">{fallback}</time> · Versions from <a href="https://endoflife.date">endoflife.date</a>
+    <p>Checked <time id="checked" datetime="{iso}">{fallback}</time> · Versions from <a href="https://www.drupal.org/project/drupal/releases">drupal.org</a>
+      and <a href="https://endoflife.date">endoflife.date</a>
       · Vulnerabilities from <a href="https://www.wordfence.com/threat-intel/">Wordfence Intelligence</a>
       and <a href="https://www.drupal.org/security">Drupal Security</a>
       · <a href="latest.json">JSON</a></p>
