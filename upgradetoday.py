@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 # --- Site settings (edit these) ---
 SITE_URL = "https://upgradetoday.dev"
 AUTHOR_NAME = "Ben"
-TIP_JAR_URL = "https://ko-fi.com/YOUR-HANDLE"  # TODO: replace with your Ko-fi page
+TIP_JAR_URL = "https://ko-fi.com/vulnerablecoffeedrinker"
 TIP_JAR_TEXT = "Patch my caffeine vulnerability"
 SOURCE_URL = "https://github.com/upgradetoday/monitor"
 
