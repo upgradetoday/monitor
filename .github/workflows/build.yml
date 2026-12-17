@@ -38,6 +38,7 @@ jobs:
         run: python3 upgradetoday.py --build site/index.html
         env:
           WORDFENCE_API_KEY: ${{ secrets.WORDFENCE_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}   # read-only; avoids GitHub's rate limit on PHP advisories
 
       - uses: actions/upload-pages-artifact@v3
         with:

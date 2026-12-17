@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""upgradetoday — latest WordPress & Drupal versions, plus the critical fixes each release addresses.
+"""upgradetoday — latest WordPress, Drupal & PHP versions, plus the critical fixes each release addresses.
 
 Two ways to run:
 
@@ -12,8 +12,10 @@ Two ways to run:
 Data sources:
     WordPress ver.  endoflife.date (open API)
     Drupal versions drupal.org release feed and endoflife.date; the newer answer wins
+    PHP versions    php.net and endoflife.date; the newer answer wins
     WordPress vulns Wordfence Intelligence v3 (free API key), cached 6 hours
     Drupal vulns    drupal.org core security advisories RSS (open)
+    PHP vulns       php/php-src security advisories on GitHub (open; GITHUB_TOKEN avoids rate limits)
 """
 import html
 import json
@@ -45,10 +47,23 @@ DRUPAL_MAJORS = (10, 11, 12)  # one card each, in this order
 DRUPAL_RELEASES_URL = "https://updates.drupal.org/release-history/drupal/current"
 DRUPAL_RSS_URL = "https://www.drupal.org/security/rss.xml"
 DRUPAL_CRITICAL_LEVELS = ("Highly critical", "Critical")
+PHP_BRANCHES_SHOWN = 4  # newest branches, one card each; new branches appear on their own
+PHP_RELEASES_URL = "https://www.php.net/releases/active.php"
+PHP_ADVISORIES_URL = ("https://api.github.com/repos/php/php-src/security-advisories"
+                      "?state=published&sort=published&direction=desc&per_page=100")
+GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 USER_AGENT = f"upgradetoday/1.0 (+{SITE_URL})"
 
 WORDPRESS_LINK = "https://wordpress.org/download/"
 DRUPAL_LINK = "https://www.drupal.org/project/drupal/releases"
+PHP_LINK = "https://www.php.net/downloads"
+
+# Where a "2+" card sends people: the full advisory list behind each product, by slug prefix
+ADVISORY_LISTS = {
+    "wordpress": "https://www.wordfence.com/threat-intel/",
+    "drupal": "https://www.drupal.org/security",
+    "php": "https://github.com/php/php-src/security/advisories",
+}
 
 
 # ---------- fetching ----------
@@ -137,26 +152,58 @@ def wordpress_critical_fixes_in(version, core_records):
     return sorted(hits, key=lambda h: -float(h["score"]))
 
 
-# ---------- Drupal versions ----------
+# ---------- Drupal and PHP versions ----------
+# A "line" is what one card tracks: (11,) for Drupal 11, (8, 4) for PHP 8.4.
+# Each source returns ({line: (version, date)}, {lines still supported}).
 
 def version_key(version):
     """'11.4.15' -> (11, 4, 15), or None for anything that isn't a stable x.y.z release."""
     return tuple(map(int, version.split("."))) if re.fullmatch(r"\d+\.\d+\.\d+", version or "") else None
 
 
-def newest_per_major(releases):
-    """[(version, date), ...] -> {major: (version, date)}, stable releases only."""
+def newest_per_line(releases, depth):
+    """[(version, date), ...] -> {line: (version, date)}, stable releases only."""
     newest = {}
     for version, date in releases:
         key = version_key(version)
-        if key and (key[0] not in newest or key > version_key(newest[key[0]][0])):
-            newest[key[0]] = (version, date)
+        if key and (key[:depth] not in newest or key > version_key(newest[key[:depth]][0])):
+            newest[key[:depth]] = (version, date)
     return newest
 
 
-def drupal_org_releases(xml_text=None):
-    """drupal.org's own release feed -> ({major: (version, date)}, supported majors)."""
-    root = ET.fromstring(xml_text if xml_text is not None else fetch(DRUPAL_RELEASES_URL))
+def endoflife_releases(slug, depth):
+    cycles = fetch_json(f"https://endoflife.date/api/v1/products/{slug}")["result"]["releases"]
+    newest = newest_per_line(
+        ((c["latest"]["name"], c["latest"].get("date") or "") for c in cycles if c.get("latest")), depth)
+    supported = {tuple(map(int, c["name"].split(".")[:depth])) for c in cycles if not c["isEol"]}
+    return newest, supported
+
+
+def merge_sources(label, sources):
+    """{line: {"version", "date", "eol"}}, using the newest release any source knows about.
+
+    One source being down or behind doesn't matter, as long as another is current.
+    """
+    found = []
+    for name, source in sources:
+        try:
+            found.append(source())
+        except Exception as e:
+            print(f"[{label}] {name} failed: {e}", file=sys.stderr)
+    result = {}
+    for line in {line for newest, _ in found for line in newest}:
+        options = [newest[line] for newest, _ in found if line in newest]
+        version, date = max(options, key=lambda o: version_key(o[0]))  # ties go to the first source
+        # End of life if any source dropped it. A line newer than everything a source
+        # supports is one that source hasn't heard of yet, so it gets no say.
+        eol = any(line not in supported and line < max(supported) for _, supported in found if supported)
+        result[line] = {"version": version, "date": date, "eol": eol}
+    return result
+
+
+def drupal_org_releases():
+    """drupal.org's own release feed."""
+    root = ET.fromstring(fetch(DRUPAL_RELEASES_URL))
     releases = []
     for rel in root.iter("release"):
         if (rel.findtext("status") or "published") != "published":
@@ -164,42 +211,24 @@ def drupal_org_releases(xml_text=None):
         stamp = rel.findtext("date") or ""
         date = f"{datetime.fromtimestamp(int(stamp), timezone.utc):%Y-%m-%d}" if stamp.isdigit() else ""
         releases.append((rel.findtext("version") or "", date))
-    newest = newest_per_major(releases)
+    newest = newest_per_line(releases, 1)
     if not newest:
         raise ValueError("no stable releases in the drupal.org feed")
-    # "10.6.,11.5.,12.0." -> {10, 11, 12}
+    # "10.6.,11.5.,12.0." -> {(10,), (11,), (12,)}
     branches = root.findtext("supported_branches") or ""
-    return newest, {int(m) for m in re.findall(r"(?:^|,)\s*(\d+)\.", branches)}
+    return newest, {(int(m),) for m in re.findall(r"(?:^|,)\s*(\d+)\.", branches)}
 
 
-def endoflife_releases(feed=None):
-    """endoflife.date -> ({major: (version, date)}, supported majors)."""
-    feed = feed if feed is not None else fetch_json("https://endoflife.date/api/v1/products/drupal")
-    cycles = feed["result"]["releases"]
-    newest = newest_per_major((c["latest"]["name"], c["latest"].get("date") or "") for c in cycles if c.get("latest"))
-    return newest, {int(c["name"].split(".")[0]) for c in cycles if not c["isEol"]}
-
-
-def drupal_versions():
-    """{major: {"version", "date", "eol"}}, using the newest release either source knows about.
-
-    One source being down or behind doesn't matter, as long as the other is current.
-    A major is end of life if either source says it has no supported branch left.
-    """
-    found = []
-    for source in (drupal_org_releases, endoflife_releases):
-        try:
-            found.append(source())
-        except Exception as e:
-            print(f"[drupal] {source.__name__} failed: {e}", file=sys.stderr)
-    result = {}
-    for major in DRUPAL_MAJORS:
-        options = [newest[major] for newest, _ in found if major in newest]
-        if options:
-            version, date = max(options, key=lambda o: version_key(o[0]))  # ties go to drupal.org
-            eol = any(supported and major not in supported for _, supported in found)
-            result[major] = {"version": version, "date": date, "eol": eol}
-    return result
+def php_net_releases():
+    """php.net's list of supported branches: {"8": {"8.4": {"version": "8.4.28", "date": "19 Nov 2026"}}}."""
+    releases = [
+        (b["version"], f"{datetime.strptime(b['date'], '%d %b %Y'):%Y-%m-%d}")
+        for branches in fetch_json(PHP_RELEASES_URL).values() for b in branches.values()
+    ]
+    newest = newest_per_line(releases, 2)
+    if not newest:
+        raise ValueError("no stable releases in the php.net feed")
+    return newest, set(newest)  # php.net only lists branches it still supports
 
 
 # ---------- Drupal (drupal.org advisories) ----------
@@ -232,6 +261,34 @@ def drupal_critical_fixes_in(version, rss_text=None):
     return sorted(hits, key=lambda h: h["score"] != "Highly critical")
 
 
+# ---------- PHP (php-src advisories on GitHub) ----------
+
+def php_advisories():
+    headers = {"Accept": "application/vnd.github+json"}
+    if GITHUB_TOKEN:
+        try:
+            return fetch_json(PHP_ADVISORIES_URL, {**headers, "Authorization": f"Bearer {GITHUB_TOKEN}"}, timeout=30)
+        except Exception as e:
+            print(f"[php] advisories with token failed, retrying without: {e}", file=sys.stderr)
+    return fetch_json(PHP_ADVISORIES_URL, headers, timeout=30)
+
+
+def php_critical_fixes_in(version, advisories):
+    """Advisories rated critical whose patched versions include `version`."""
+    hits = []
+    for a in advisories:
+        patched = {v for x in a.get("vulnerabilities") or []
+                   for v in re.findall(r"\d+\.\d+\.\d+", x.get("patched_versions") or "")}
+        if a.get("severity") == "critical" and version in patched:
+            hits.append({
+                "title": a.get("summary") or "Untitled",
+                "score": "Critical",
+                "cve": a.get("cve_id") or "",
+                "link": a.get("html_url") or ADVISORY_LISTS["php"],
+            })
+    return hits
+
+
 # ---------- assembling ----------
 
 def new_item(slug, name, link, version=None, date="", eol=False):
@@ -262,14 +319,31 @@ def get_data():
     except Exception as e:
         print(f"[drupal] advisory feed failed: {e}", file=sys.stderr)
         rss = ""  # unparseable, so each card reports the data as unavailable
-    versions = drupal_versions()
+    versions = merge_sources("drupal", [("drupal.org", drupal_org_releases),
+                                        ("endoflife.date", lambda: endoflife_releases("drupal", 1))])
     data = [wordpress]
     for major in DRUPAL_MAJORS:
-        found = versions.get(major, {})
+        found = versions.get((major,), {})
         link = f"{DRUPAL_LINK}/{found['version']}" if found else DRUPAL_LINK
         item = new_item(f"drupal-{major}", f"Drupal {major}", link, **found)
         add_fixes(item, lambda v: drupal_critical_fixes_in(v, rss))
         data.append(item)
+
+    try:
+        advisories = php_advisories()
+    except Exception as e:
+        print(f"[php] advisory feed failed: {e}", file=sys.stderr)
+        advisories = None  # not iterable, so each card reports the data as unavailable
+    versions = merge_sources("php", [("php.net", php_net_releases),
+                                     ("endoflife.date", lambda: endoflife_releases("php", 2))])
+    for line in sorted(versions)[-PHP_BRANCHES_SHOWN:]:
+        found, branch = versions[line], ".".join(map(str, line))
+        link = f"https://www.php.net/ChangeLog-{line[0]}.php#{found['version']}"
+        item = new_item(f"php-{branch}", f"PHP {branch}", link, **found)
+        add_fixes(item, lambda v: php_critical_fixes_in(v, advisories))
+        data.append(item)
+    if not versions:
+        data.append(new_item("php", "PHP", PHP_LINK))
     return data
 
 
@@ -350,11 +424,10 @@ def summary_sentences(data):
 
 
 def page_title(data):
-    # "WordPress 7.2 & Drupal 12.0.1, 11.5.1, 10.6.24"
-    wordpress = [i["version"] for i in data if i["version"] and i["slug"] == "wordpress"]
-    drupal = [i["version"] for i in reversed(data) if i["version"] and i["slug"] != "wordpress"]
-    parts = [f"{name} {', '.join(v)}" for name, v in (("WordPress", wordpress), ("Drupal", drupal)) if v]
-    lead = " & ".join(parts) if parts else "Latest WordPress & Drupal releases"
+    # Newest of each: "WordPress 7.2, Drupal 12.0.1, PHP 8.6.0"
+    newest = {i["name"].split()[0]: i["version"] for i in data if i["version"]}
+    parts = [f"{name} {version}" for name, version in newest.items()]
+    lead = ", ".join(parts) if parts else "Latest WordPress, Drupal & PHP releases"
     return f"{lead}: Critical Security Fixes | Upgrade Today"
 
 
@@ -431,8 +504,8 @@ def llms_txt(data, checked_at):
     lines = [
         "# Upgrade Today",
         "",
-        "> Do I need to upgrade WordPress or Drupal today? This page shows the latest stable release "
-        "of WordPress and of each recent Drupal major version, and only the critical security vulnerabilities that release fixes. Updated hourly.",
+        "> Do I need to upgrade WordPress, Drupal or PHP today? This page shows the latest stable release "
+        "of WordPress and of each recent Drupal and PHP version, and only the critical security vulnerabilities that release fixes. Updated hourly.",
         "",
         f"Last checked: {checked_at:%Y-%m-%d %H:%M} UTC",
         "",
@@ -455,9 +528,11 @@ def llms_txt(data, checked_at):
         "## Data",
         "",
         f"- [latest.json]({SITE_URL}/latest.json): the same information as JSON",
-        "- Versions: drupal.org and endoflife.date. WordPress vulnerabilities: Wordfence Intelligence (core entries rated Critical "
+        "- WordPress and Drupal versions: drupal.org and endoflife.date. WordPress vulnerabilities: Wordfence Intelligence (core entries rated Critical "
         "whose patched versions include the latest release). Drupal: drupal.org core advisories rated "
-        "Critical or Highly critical that name the latest release as the fix.",
+        "Critical or Highly critical that name the latest release as the fix. PHP versions: php.net and "
+        "endoflife.date. PHP vulnerabilities: php-src advisories on GitHub rated critical whose patched versions "
+        "include the latest release.",
         "",
     ]
     return "\n".join(lines)
@@ -470,6 +545,16 @@ def vuln_section(item):
         return ""
     if not item["vulns"]:
         return '<div class="vulns"><p class="none">No critical fixes in this release</p></div>'
+    if len(item["vulns"]) > 1:
+        link = html.escape(ADVISORY_LISTS[item["slug"].split("-")[0]])
+        return f'''<div class="vulns">
+        <p class="vhead">Critical fixes</p>
+        <ul><li><a class="many" href="{link}" target="_blank" rel="noopener"
+                   aria-label="2 or more critical fixes in {html.escape(item["name"])}: see all advisories">
+            <span class="count">2+</span>
+            <span class="vtitle">See all advisories</span>
+          </a></li></ul>
+      </div>'''
     rows = ""
     for v in item["vulns"]:
         numeric = isinstance(v["score"], (int, float))
@@ -479,9 +564,8 @@ def vuln_section(item):
             <span class="score{"" if numeric else " level"}">{html.escape(str(v["score"]))}</span>
             <span class="vtitle">{html.escape(v["title"])}{cve}</span>
           </a></li>'''
-    n = len(item["vulns"])
     return f'''<div class="vulns">
-        <p class="vhead">{n} critical fix{"es" if n != 1 else ""}</p>
+        <p class="vhead">1 critical fix</p>
         <ul>{rows}</ul>
       </div>'''
 
@@ -516,7 +600,7 @@ def render(data, checked_at):
            f'<span class="heart" aria-hidden="true">♥</span> {html.escape(TIP_JAR_TEXT)}</a>' if TIP_JAR_URL else "")
     title = html.escape(page_title(data))
     summary = summary_sentences(data)
-    description = html.escape(summary or "The latest WordPress and Drupal releases, and only the critical "
+    description = html.escape(summary or "The latest WordPress, Drupal and PHP releases, and only the critical "
                                          "security vulnerabilities each one fixes. Updated hourly.")
     ld = json.dumps(json_ld(data, checked_at), indent=1).replace("</", "<\\/")
     favicon = "data:image/svg+xml," + urllib.parse.quote(favicon_svg(PIXEL_MONITOR))
@@ -627,10 +711,11 @@ def render(data, checked_at):
     font: 700 .8rem/1.4 ui-monospace, Menlo, monospace; color: var(--critical);
   }}
   .score.level {{ font: 600 .65rem/1.9 system-ui, sans-serif; letter-spacing: .08em; text-transform: uppercase; }}
+  .count {{ font: 700 1.6rem/1.2 ui-monospace, "SF Mono", Menlo, monospace; color: var(--critical); }}
   .cve {{ display: block; color: var(--muted); font-size: .75rem; white-space: nowrap; }}
   footer {{
     display: flex; flex-direction: column; gap: .4rem; padding-bottom: .5rem;
-    font-size: .75rem; line-height: 1.5; color: var(--muted); text-align: center; max-width: 980px;
+    font-size: .75rem; line-height: 1.5; color: var(--muted); text-align: center; max-width: 1120px;
   }}
   footer a {{ color: inherit; }}
   @media (max-width: 860px) {{ .grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
@@ -646,17 +731,19 @@ def render(data, checked_at):
     <header class="hero">
       {pixel_art_svg(PIXEL_MONITOR)}
       <p class="headline">For all the humans still running security the old way…</p>
-      <h1 class="eyebrow">Latest WordPress &amp; Drupal Releases</h1>
+      <h1 class="eyebrow">Latest WordPress, Drupal &amp; PHP Releases</h1>
     </header>
     <div class="grid">{cards}
     </div>
     {tip}
   </main>
   <footer>
-    <p>Checked <time id="checked" datetime="{iso}">{fallback}</time> · Versions from <a href="https://www.drupal.org/project/drupal/releases">drupal.org</a>
+    <p>Checked <time id="checked" datetime="{iso}">{fallback}</time> · Versions from <a href="https://www.drupal.org/project/drupal/releases">drupal.org</a>,
+      <a href="https://www.php.net/downloads">php.net</a>
       and <a href="https://endoflife.date">endoflife.date</a>
-      · Vulnerabilities from <a href="https://www.wordfence.com/threat-intel/">Wordfence Intelligence</a>
-      and <a href="https://www.drupal.org/security">Drupal Security</a>
+      · Vulnerabilities from <a href="https://www.wordfence.com/threat-intel/">Wordfence Intelligence</a>,
+      <a href="https://www.drupal.org/security">Drupal Security</a>
+      and <a href="https://github.com/php/php-src/security/advisories">PHP Security</a>
       · <a href="latest.json">JSON</a></p>
     <p>Idea &amp; conceptual design by {html.escape(AUTHOR_NAME)} - Code &amp; UI written by Claude
       · <a href="{html.escape(SOURCE_URL)}">Source</a></p>
